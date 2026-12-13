@@ -1,0 +1,42 @@
+name: entropy-shield
+version: "1.0.0"
+manifest_version: 2
+api_version: 1
+description: "Offline Shannon entropy profiler, bounded multi-layer deobfuscator, RFC 7519 JWT security inspector, and passive/opt-in redacting tool-result auditor."
+author: "1nc0gn30 (Zoth Studio)"
+license: MIT
+homepage: "https://github.com/1nc0gn30/hermes-entropy-shield"
+tags:
+  - security
+  - entropy
+  - jwt
+  - deobfuscation
+  - secrets
+  - audit
+  - offline
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - entropy_analyze
+  - entropy_deobfuscate
+  - entropy_inspect_jwt
+  - entropy_shield_stats
+provides_hooks:
+  - transform_tool_result
+requires_env: []
+config_schema:
+  scan_tool_results:
+    type: bool
+    default: true
+    description: "Inspect tool outputs (first 64 KiB) in transform_tool_result for high-entropy secrets and obfuscated blobs."
+  redact_detected_secrets:
+    type: bool
+    default: false
+    description: "Opt-in: redact high-entropy secret-like tokens in tool results with ctx.redact_text and [ENTROPY_REDACTED]. When false, operates in passive audit mode without mutating output."
+  entropy_threshold:
+    type: float
+    default: 4.5
+    description: "Minimum Shannon entropy (bits/char) required to flag a candidate high-entropy token."
+  min_token_len:
+    type: int
+    default: 24
+    description: "Minimum character length for candidate high-entropy token detection."
