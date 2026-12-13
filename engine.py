@@ -20,8 +20,9 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import unquote
 
 MAX_INPUT_BYTES = 64 * 1024  # 64 KiB

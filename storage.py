@@ -18,10 +18,11 @@ import stat
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 PLUGIN_DATA_NAMESPACE = "entropy-shield"
 STATS_FILENAME = "stats.json"
