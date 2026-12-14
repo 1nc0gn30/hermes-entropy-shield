@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import json
 import math
@@ -760,7 +761,8 @@ def _coerce_scalar(raw: str) -> Any:
 def test_manifest_v2_and_registration_parity():
     manifest = _parse_manifest_stdlib((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
     assert manifest["name"] == "entropy-shield"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.1.0"
+    assert PLUGIN.__version__ == "1.1.0"
     assert manifest["manifest_version"] == 2
     assert manifest["api_version"] == 1
     assert manifest["license"] == "MIT"
@@ -774,6 +776,23 @@ def test_manifest_v2_and_registration_parity():
     assert sorted(ctx.tools.keys()) == sorted(manifest["provides_tools"])
     for tname, entry in ctx.tools.items():
         assert entry["schema"]["name"] == tname
+
+    # Verify v1.1.0 tool schema additions.
+    analyze_props = ctx.tools["entropy_analyze"]["schema"]["parameters"]["properties"]
+    assert "ignore_substrings" in analyze_props
+    assert analyze_props["ignore_substrings"]["type"] == "array"
+
+    jwt_props = ctx.tools["entropy_inspect_jwt"]["schema"]["parameters"]["properties"]
+    assert "clock_skew_seconds" in jwt_props
+    assert jwt_props["clock_skew_seconds"]["type"] == "integer"
+
+    # Verify release docs and banner embed exist.
+    assert (REPO_ROOT / "docs" / "banner.png").is_file()
+    assert (REPO_ROOT / "SECURITY.md").is_file()
+    assert (REPO_ROOT / "CHANGELOG.md").is_file()
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "![Entropy Shield Hermes Plugin Banner](docs/banner.png)" in readme_text
+    assert "1.1.0" in readme_text
 
     # Every registered hook matches provides_hooks verbatim.
     assert sorted(ctx.hooks.keys()) == sorted(manifest["provides_hooks"])
@@ -1179,3 +1198,442 @@ def test_hook_handles_large_multi_mb_output_preserving_exact_tail():
     assert head_secret not in out
     assert out.endswith(tail_marker)
     assert len(out) > 2 * 1024 * 1024
+
+
+# ─── 8. v1.1.0 Enhancements, RFC 7515 crit, Lifecycle & Concurrency Tests ────
+
+
+def test_hotspot_fingerprint_stability_and_non_reversibility():
+    spike_a = _synth_high_entropy_blob()
+    spike_b = "Q4wE9rT2yU7iO1pA6sD3fG8hJ5kL0zX9cV2bN4mK7qW"
+    prefix = "ordinary low entropy prose repeated " * 3
+    suffix = " trailing ordinary plain words " * 3
+    payload_a = prefix + spike_a + suffix
+    payload_b = prefix + spike_b + suffix
+
+    res_a1 = ENGINE.analyze_entropy(payload_a, window_size=32, window_step=16, entropy_threshold=4.5)
+    res_a2 = ENGINE.analyze_entropy(payload_a, window_size=32, window_step=16, entropy_threshold=4.5)
+    res_b = ENGINE.analyze_entropy(payload_b, window_size=32, window_step=16, entropy_threshold=4.5)
+
+    assert res_a1["hotspot_count"] >= 1
+    assert res_a1["hotspots"] == res_a2["hotspots"]
+
+    for h in res_a1["hotspots"]:
+        fp = h["fingerprint"]
+        assert isinstance(fp, str) and len(fp) == 8
+        assert all(c in "0123456789abcdef" for c in fp)
+        chunk = payload_a[h["start"]:h["end"]]
+        expected_fp = hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:8]
+        assert fp == expected_fp
+        # Raw high-entropy spike must never appear verbatim in hotspot fingerprint or preview.
+        assert spike_a not in fp
+        assert spike_a not in h["preview"]
+
+    # Distinct spikes yield distinct hotspot fingerprint sets.
+    fps_a = {h["fingerprint"] for h in res_a1["hotspots"]}
+    fps_b = {h["fingerprint"] for h in res_b["hotspots"]}
+    assert fps_a != fps_b
+
+    # Short input (len <= window_size) also produces a deterministic 8-char fingerprint.
+    short_chunk = spike_a[:28]
+    short_hs = ENGINE.sliding_window_hotspots(short_chunk, window_size=32, threshold=4.2)
+    assert len(short_hs) == 1
+    assert short_hs[0]["fingerprint"] == hashlib.sha256(short_chunk.encode("utf-8")).hexdigest()[:8]
+
+    # Candidate entries also carry matching 8-char SHA-256 fingerprints without raw secret leaks.
+    assert res_a1["candidate_count"] >= 1
+    cand = res_a1["candidates"][0]
+    assert cand["fingerprint"] == hashlib.sha256(spike_a.encode("utf-8")).hexdigest()[:8]
+    assert spike_a not in json.dumps(res_a1)
+
+
+def test_ignore_substrings_filtering_and_bounds_handling():
+    spike_a = "Z9xC8vB7nM6aS5dF4gH3jK2lQ1wE0rT8yU"
+    spike_b = "P1oI2uY3tR4eW5qA6sD7fG8hJ9kL0zX4cV"
+    spacer = " " + ("low entropy filler text " * 5) + " "
+    combined = spacer + spike_a + spacer + spike_b + spacer
+
+    baseline = ENGINE.analyze_entropy(combined, window_size=32, window_step=8, entropy_threshold=4.5)
+    assert baseline["hotspot_count"] >= 2
+
+    # Filtering by spike_a substring removes hotspots containing spike_a while preserving spike_b.
+    filtered = ENGINE.analyze_entropy(
+        combined,
+        window_size=32,
+        window_step=8,
+        entropy_threshold=4.5,
+        ignore_substrings=[spike_a[:16], ""],
+    )
+    assert filtered["ignored_substrings_count"] == 1
+    assert 0 < filtered["hotspot_count"] < baseline["hotspot_count"]
+    for h in filtered["hotspots"]:
+        assert spike_a[:16] not in combined[h["start"]:h["end"]]
+
+    # Filtering both spikes suppresses all hotspots; empty string alone must never suppress hotspots.
+    empty_only = ENGINE.analyze_entropy(
+        combined,
+        window_size=32,
+        window_step=8,
+        entropy_threshold=4.5,
+        ignore_substrings=["", ""],
+    )
+    assert empty_only["ignored_substrings_count"] == 0
+    assert empty_only["hotspot_count"] == baseline["hotspot_count"]
+
+    both_ignored = ENGINE.analyze_entropy(
+        spike_a[:28],
+        window_size=32,
+        entropy_threshold=4.2,
+        ignore_substrings=[spike_a[:12]],
+    )
+    assert both_ignored["hotspot_count"] == 0
+
+    # Engine direct API defensively caps at 32 items and 128 chars each.
+    normalized = ENGINE.normalize_ignore_substrings([f"item_{i}_" + ("x" * 150) for i in range(45)])
+    assert len(normalized) == ENGINE.MAX_IGNORE_SUBSTRINGS
+    assert all(len(s) == ENGINE.MAX_IGNORE_SUBSTRING_LEN for s in normalized)
+
+    # Tool handler enforces strict bounds and accepts valid lists up to 32 x 128 chars.
+    ok_tool = json.loads(TOOLS.handle_entropy_analyze({
+        "text": combined,
+        "window_size": 32,
+        "window_step": 8,
+        "ignore_substrings": [spike_a[:16]],
+    }))
+    assert ok_tool["ok"] is True
+    assert ok_tool["analysis"]["hotspot_count"] == filtered["hotspot_count"]
+
+    max_valid = json.loads(TOOLS.handle_entropy_analyze({
+        "text": "simple text",
+        "ignore_substrings": ["a" * ENGINE.MAX_IGNORE_SUBSTRING_LEN for _ in range(ENGINE.MAX_IGNORE_SUBSTRINGS)],
+    }))
+    assert max_valid["ok"] is True
+
+    for bad_val in (
+        "not-a-list",
+        [123],
+        [f"s{i}" for i in range(ENGINE.MAX_IGNORE_SUBSTRINGS + 1)],
+        ["x" * (ENGINE.MAX_IGNORE_SUBSTRING_LEN + 1)],
+    ):
+        err = json.loads(TOOLS.handle_entropy_analyze({"text": "ok", "ignore_substrings": bad_val}))
+        assert err["ok"] is False
+        assert err["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_jwt_clock_skew_seconds_clamping_and_exp_nbf_tolerance():
+    now = 1750000000
+
+    # Token expired 45 seconds ago.
+    exp_tok = _make_jwt(
+        {"alg": "RS256", "typ": "JWT"},
+        {"sub": "u1", "iss": "issuer", "aud": "api", "iat": now - 600, "exp": now - 45},
+    )
+    r_zero = ENGINE.inspect_jwt(exp_tok, now_ts=now, clock_skew_seconds=0)
+    assert r_zero["timestamps"]["clock_skew_seconds"] == 0
+    assert r_zero["timestamps"]["is_expired"] is True
+    assert "expired_token" in {f["id"] for f in r_zero["findings"]}
+
+    r_exact = ENGINE.inspect_jwt(exp_tok, now_ts=now, clock_skew_seconds=45)
+    assert r_exact["timestamps"]["clock_skew_seconds"] == 45
+    assert r_exact["timestamps"]["is_expired"] is False
+    assert "expired_token" not in {f["id"] for f in r_exact["findings"]}
+    assert r_exact["risk_level"] == "clean"
+
+    # Negative skew clamps to 0.
+    r_neg = ENGINE.inspect_jwt(exp_tok, now_ts=now, clock_skew_seconds=-120)
+    assert r_neg["timestamps"]["clock_skew_seconds"] == 0
+    assert r_neg["timestamps"]["is_expired"] is True
+
+    # Skew > 300 clamps to 300: 250s expired is tolerated, 400s expired is still flagged.
+    exp_250 = _make_jwt(
+        {"alg": "RS256"},
+        {"sub": "u2", "iss": "issuer", "aud": "api", "iat": now - 600, "exp": now - 250},
+    )
+    r_250 = ENGINE.inspect_jwt(exp_250, now_ts=now, clock_skew_seconds=999)
+    assert r_250["timestamps"]["clock_skew_seconds"] == 300
+    assert r_250["timestamps"]["is_expired"] is False
+
+    exp_400 = _make_jwt(
+        {"alg": "RS256"},
+        {"sub": "u3", "iss": "issuer", "aud": "api", "iat": now - 600, "exp": now - 400},
+    )
+    r_400 = ENGINE.inspect_jwt(exp_400, now_ts=now, clock_skew_seconds=999)
+    assert r_400["timestamps"]["clock_skew_seconds"] == 300
+    assert r_400["timestamps"]["is_expired"] is True
+    assert "expired_token" in {f["id"] for f in r_400["findings"]}
+
+    # nbf 120 seconds in the future: tolerated at skew=120, flagged at skew=60.
+    nbf_tok = _make_jwt(
+        {"alg": "ES256"},
+        {"sub": "u4", "iss": "issuer", "aud": "api", "iat": now - 10, "nbf": now + 120, "exp": now + 3600},
+    )
+    r_nbf_fail = ENGINE.inspect_jwt(nbf_tok, now_ts=now, clock_skew_seconds=60)
+    assert r_nbf_fail["timestamps"]["is_not_yet_valid"] is True
+    assert "future_nbf" in {f["id"] for f in r_nbf_fail["findings"]}
+
+    r_nbf_ok = ENGINE.inspect_jwt(nbf_tok, now_ts=now, clock_skew_seconds=120)
+    assert r_nbf_ok["timestamps"]["is_not_yet_valid"] is False
+    assert "future_nbf" not in {f["id"] for f in r_nbf_ok["findings"]}
+
+    # Tool handler clamps ints and rejects non-int / bool.
+    live_now = int(time.time())
+    live_tok = _make_jwt(
+        {"alg": "RS256"},
+        {"sub": "u5", "iss": "issuer", "aud": "api", "iat": live_now - 60, "exp": live_now + 600},
+    )
+    clamped_hi = json.loads(TOOLS.handle_entropy_inspect_jwt({"token": live_tok, "clock_skew_seconds": 900}))
+    assert clamped_hi["ok"] is True
+    assert clamped_hi["jwt"]["timestamps"]["clock_skew_seconds"] == 300
+
+    clamped_lo = json.loads(TOOLS.handle_entropy_inspect_jwt({"token": live_tok, "clock_skew_seconds": -15}))
+    assert clamped_lo["ok"] is True
+    assert clamped_lo["jwt"]["timestamps"]["clock_skew_seconds"] == 0
+
+    for bad_skew in (True, "30", 12.5, [30]):
+        bad_res = json.loads(TOOLS.handle_entropy_inspect_jwt({"token": live_tok, "clock_skew_seconds": bad_skew}))
+        assert bad_res["ok"] is False
+        assert bad_res["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_jwt_rfc7515_crit_header_validation_cases():
+    now = 1750000000
+    base_payload = {"sub": "u1", "iss": "issuer", "aud": "api", "iat": now - 30, "exp": now + 600}
+
+    # 1. Structurally valid crit with matching custom extension header -> flagged as unsupported critical extension.
+    valid_crit = _make_jwt({"alg": "RS256", "crit": ["x-tenant"], "x-tenant": "acme"}, base_payload)
+    r_valid = ENGINE.inspect_jwt(valid_crit, now_ts=now)
+    ids_valid = {f["id"] for f in r_valid["findings"]}
+    assert "header_crit_present" in ids_valid
+    assert "header_crit_unsupported" in ids_valid
+    assert "header_crit_invalid" not in ids_valid
+    assert "header_crit_standard_header" not in ids_valid
+    assert "header_crit_missing_extension" not in ids_valid
+    assert "header_crit_duplicate" not in ids_valid
+
+    # 2. Invalid crit structures: empty list, non-list, empty string entry, whitespace entry, non-string entry.
+    for bad_crit in ([], "x-tenant", 42, [""], ["   "], [123], ["x-ok", ""]):
+        hdr: dict[str, Any] = {"alg": "RS256", "crit": bad_crit, "x-ok": "1"}
+        res = ENGINE.inspect_jwt(_make_jwt(hdr, base_payload), now_ts=now)
+        assert "header_crit_invalid" in {f["id"] for f in res["findings"]}, f"Failed for crit={bad_crit!r}"
+
+    # 3. Every RFC 7515 standard JWS header name listed in crit is flagged as header_crit_standard_header.
+    std_headers = ("alg", "jku", "jwk", "kid", "x5u", "x5c", "x5t", "x5t#S256", "typ", "cty", "crit")
+    for std_name in std_headers:
+        hdr_std: dict[str, Any] = {"alg": "RS256", "crit": [std_name]}
+        if std_name not in ("alg", "crit"):
+            hdr_std[std_name] = "test-val"
+        res_std = ENGINE.inspect_jwt(_make_jwt(hdr_std, base_payload), now_ts=now)
+        ids_std = {f["id"] for f in res_std["findings"]}
+        assert "header_crit_standard_header" in ids_std, f"Standard header {std_name!r} not flagged"
+        assert "header_crit_unsupported" not in ids_std
+
+    # 4. Listed extension header absent from JOSE header object -> header_crit_missing_extension.
+    missing_tok = _make_jwt({"alg": "RS256", "crit": ["x-absent"]}, base_payload)
+    r_missing = ENGINE.inspect_jwt(missing_tok, now_ts=now)
+    ids_missing = {f["id"] for f in r_missing["findings"]}
+    assert "header_crit_missing_extension" in ids_missing
+    assert "header_crit_unsupported" not in ids_missing
+
+    # 5. Duplicate entries in crit -> header_crit_duplicate.
+    dup_tok = _make_jwt({"alg": "RS256", "crit": ["x-dup", "x-dup"], "x-dup": True}, base_payload)
+    r_dup = ENGINE.inspect_jwt(dup_tok, now_ts=now)
+    ids_dup = {f["id"] for f in r_dup["findings"]}
+    assert {"header_crit_duplicate", "header_crit_unsupported"}.issubset(ids_dup)
+
+    # 6. Control characters inside crit extension name are escaped in finding messages.
+    ansi_tok = _make_jwt({"alg": "RS256", "crit": ["x-\x1b[31mext"]}, base_payload)
+    r_ansi = ENGINE.inspect_jwt(ansi_tok, now_ts=now)
+    for finding in r_ansi["findings"]:
+        assert "\x1b" not in finding["message"]
+
+
+def test_slash_command_entropy_mode_read_only(tmp_path: Path):
+    stats_file = tmp_path / "plugin-data" / "entropy-shield" / "stats.json"
+
+    # Passive default mode.
+    ctx_passive = FakeCtx({
+        "scan_tool_results": True,
+        "redact_detected_secrets": False,
+        "entropy_threshold": 4.5,
+        "min_token_len": 24,
+    })
+    PLUGIN.register(ctx_passive)
+    cmd = ctx_passive.commands["entropy"]["handler"]
+
+    help_out = cmd("help")
+    assert "/entropy mode" in help_out
+
+    mode_passive = cmd("mode")
+    assert "guard_mode=passive_audit" in mode_passive
+    assert "scan_tool_results=True" in mode_passive
+    assert "redact_detected_secrets=false" in mode_passive
+    assert "entropy_threshold=4.5" in mode_passive
+    assert "min_token_len=24" in mode_passive
+    # Must NOT create stats.json or mutate config.
+    assert not stats_file.exists()
+
+    # Passing extra args to /entropy mode stays strictly read-only.
+    mode_extra = cmd("mode active_redact")
+    assert "read-only" in mode_extra
+    assert "guard_mode=passive_audit" in mode_extra
+    assert ctx_passive.config["redact_detected_secrets"] is False
+    assert not stats_file.exists()
+
+    # Active redaction mode with custom thresholds.
+    ctx_active = FakeCtx({
+        "scan_tool_results": True,
+        "redact_detected_secrets": True,
+        "entropy_threshold": 5.1,
+        "min_token_len": 32,
+    })
+    PLUGIN.register(ctx_active)
+    mode_active = ctx_active.commands["entropy"]["handler"]("mode")
+    assert "guard_mode=active_redact" in mode_active
+    assert "ctx.redact_text=bound" in mode_active
+    assert "[ENTROPY_REDACTED]" in mode_active
+    assert "entropy_threshold=5.1" in mode_active
+    assert "min_token_len=32" in mode_active
+    assert not stats_file.exists()
+
+    # Disabled scanning mode.
+    ctx_off = FakeCtx({"scan_tool_results": False, "redact_detected_secrets": True})
+    PLUGIN.register(ctx_off)
+    mode_off = ctx_off.commands["entropy"]["handler"]("mode")
+    assert "guard_mode=disabled" in mode_off
+    assert "scan_tool_results=False" in mode_off
+    assert not stats_file.exists()
+
+
+def test_hot_reload_register_unload_reregister_lifecycle():
+    secret = _synth_provider_token()
+
+    # Cycle 1: register passive context.
+    ctx1 = FakeCtx({"scan_tool_results": True, "redact_detected_secrets": False, "entropy_threshold": 4.5})
+    PLUGIN.register(ctx1)
+    assert TOOLS.get_bound_ctx() is ctx1
+    assert TOOLS.on_transform_tool_result(tool_name="terminal", result=f"k={secret}") is None
+    assert "guard_mode=passive_audit" in ctx1.commands["entropy"]["handler"]("mode")
+
+    # Unload cycle 1.
+    assert len(ctx1.unload_callbacks) == 1
+    ctx1.unload_callbacks[0]()
+    assert TOOLS.get_bound_ctx() is None
+    # Unbound hook stays safe and falls back to passive default.
+    assert TOOLS.on_transform_tool_result(tool_name="terminal", result=f"k={secret}") is None
+
+    # Cycle 2: hot-reload with active redaction and custom threshold.
+    ctx2 = FakeCtx({"scan_tool_results": True, "redact_detected_secrets": True, "entropy_threshold": 4.8})
+    PLUGIN.register(ctx2)
+    assert TOOLS.get_bound_ctx() is ctx2
+    assert "guard_mode=active_redact" in ctx2.commands["entropy"]["handler"]("mode")
+    assert "entropy_threshold=4.8" in ctx2.commands["entropy"]["handler"]("mode")
+
+    redacted = TOOLS.on_transform_tool_result(tool_name="terminal", result=f"k={secret}")
+    assert isinstance(redacted, str)
+    assert secret not in redacted
+    assert ENGINE.ENTROPY_REDACTED_MARKER in redacted
+
+    # Unload cycle 2 cleanly.
+    ctx2.unload_callbacks[0]()
+    assert TOOLS.get_bound_ctx() is None
+
+
+def test_multi_profile_hermes_home_switching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    profile_a = tmp_path / "profile_alpha"
+    profile_b = tmp_path / "profile_beta"
+    profile_a.mkdir()
+    profile_b.mkdir()
+
+    ctx = FakeCtx({"scan_tool_results": True, "redact_detected_secrets": False})
+    PLUGIN.register(ctx)
+    secret = _synth_provider_token()
+
+    # Profile A records 2 scans.
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+    TOOLS.on_transform_tool_result(tool_name="terminal", result=f"a1={secret}")
+    TOOLS.on_transform_tool_result(tool_name="terminal", result=f"a2={secret}")
+    res_a = json.loads(TOOLS.handle_entropy_shield_stats({}))
+    assert res_a["ok"] is True
+    assert res_a["stats"]["total_scans"] == 2
+    assert str(profile_a) in res_a["stats_path"]
+    assert not (profile_b / "plugin-data").exists()
+
+    # Switch to Profile B -> completely isolated telemetry starting at 0.
+    monkeypatch.setenv("HERMES_HOME", str(profile_b))
+    res_b0 = json.loads(TOOLS.handle_entropy_shield_stats({}))
+    assert res_b0["ok"] is True
+    assert res_b0["stats"]["total_scans"] == 0
+    assert str(profile_b) in res_b0["stats_path"]
+
+    TOOLS.on_transform_tool_result(tool_name="web_extract", result=f"b1={secret}")
+    res_b1 = json.loads(TOOLS.handle_entropy_shield_stats({}))
+    assert res_b1["stats"]["total_scans"] == 1
+    assert res_b1["stats"]["by_tool"].get("web_extract", 0) >= 1
+    assert "terminal" not in res_b1["stats"]["by_tool"]
+
+    # Switch back to Profile A -> original counts remain untouched.
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+    res_a_again = json.loads(TOOLS.handle_entropy_shield_stats({}))
+    assert res_a_again["stats"]["total_scans"] == 2
+    assert "web_extract" not in res_a_again["stats"]["by_tool"]
+
+
+def test_multithreaded_concurrent_tools_hook_and_mode():
+    ctx = FakeCtx({"scan_tool_results": True, "redact_detected_secrets": True})
+    PLUGIN.register(ctx)
+
+    now = int(time.time())
+    jwt_tok = _make_jwt(
+        {"alg": "RS256", "crit": ["x-org"], "x-org": "nullai"},
+        {"sub": "worker", "iss": "issuer", "aud": "api", "iat": now - 10, "exp": now - 20},
+    )
+    b64_blob = base64.b64encode(b"concurrent-decode-ok").decode("ascii")
+    spike = _synth_high_entropy_blob()
+    provider_tok = _synth_provider_token()
+
+    errors: list[Exception] = []
+    fingerprints_seen: set[str] = set()
+    fp_lock = threading.Lock()
+    workers = 6
+    iterations = 8
+
+    def _run_worker(worker_id: int) -> None:
+        try:
+            for step in range(iterations):
+                an = json.loads(TOOLS.handle_entropy_analyze({"text": f"w{worker_id}_{step} {spike}"}))
+                assert an["ok"] is True
+                assert an["analysis"]["hotspot_count"] >= 1
+                with fp_lock:
+                    fingerprints_seen.add(an["analysis"]["candidates"][0]["fingerprint"])
+
+                dec = json.loads(TOOLS.handle_entropy_deobfuscate({"text": b64_blob, "max_depth": 2}))
+                assert dec["ok"] is True
+                assert dec["deobfuscation"]["decoded_preview"] == "concurrent-decode-ok"
+
+                jt = json.loads(TOOLS.handle_entropy_inspect_jwt({"token": jwt_tok, "clock_skew_seconds": 30}))
+                assert jt["ok"] is True
+                assert jt["jwt"]["timestamps"]["is_expired"] is False
+                assert "header_crit_unsupported" in {f["id"] for f in jt["jwt"]["findings"]}
+
+                mode_text = ctx.commands["entropy"]["handler"]("mode")
+                assert "guard_mode=active_redact" in mode_text
+
+                hook_out = TOOLS.on_transform_tool_result(
+                    tool_name=f"worker_{worker_id}",
+                    result=f"val={provider_tok}",
+                )
+                assert isinstance(hook_out, str) and provider_tok not in hook_out
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run_worker, args=(i,)) for i in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20.0)
+
+    assert not errors
+    assert len(fingerprints_seen) == 1
+    stats = STORAGE.load_stats()
+    assert stats["total_scans"] == workers * iterations
+    assert stats["total_redactions"] >= workers * iterations

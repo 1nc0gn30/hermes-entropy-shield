@@ -37,6 +37,10 @@ DEFAULT_WINDOW_SIZE = 32
 DEFAULT_WINDOW_STEP = 16
 MAX_HOTSPOTS = 24
 MAX_CANDIDATES = 50
+MAX_IGNORE_SUBSTRINGS = 32
+MAX_IGNORE_SUBSTRING_LEN = 128
+DEFAULT_CLOCK_SKEW_SECONDS = 0
+MAX_CLOCK_SKEW_SECONDS = 300
 MAX_JWT_JSON_DEPTH = 32
 MAX_PEM_BLOCK_BYTES = 16 * 1024
 ENTROPY_REDACTED_MARKER = "[ENTROPY_REDACTED]"
@@ -226,6 +230,21 @@ _KNOWN_SAFE_ALGS = frozenset({
     "EdDSA",
 })
 _HMAC_ALGS = frozenset({"HS256", "HS384", "HS512"})
+
+# Standard JWS Header Parameter names defined by RFC 7515 section 4.1.
+_JWS_STANDARD_HEADERS = frozenset({
+    "alg",
+    "jku",
+    "jwk",
+    "kid",
+    "x5u",
+    "x5c",
+    "x5t",
+    "x5t#S256",
+    "typ",
+    "cty",
+    "crit",
+})
 
 _SEVERITY_ORDER = {"clean": 0, "none": 0, "info": 1, "low": 2, "medium": 3, "high": 4, "critical": 5}
 _SEVERITY_PENALTY = {"critical": 40, "high": 20, "medium": 10, "low": 5, "info": 0}
@@ -457,12 +476,17 @@ def _token_char_classes(token: str) -> list[str]:
     return classes
 
 
+def _sha256_fingerprint(text: str) -> str:
+    """Return an 8-character non-reversible SHA-256 hex fingerprint of *text*."""
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:8]
+
+
 def _mask_token(token: str) -> str:
     """Return a non-recoverable masked representation of a secret-like token."""
     n = len(token)
     if n <= 8:
         return f"[masked len={n}]"
-    digest = hashlib.sha256(token.encode("utf-8", errors="replace")).hexdigest()[:8]
+    digest = _sha256_fingerprint(token)
     return f"{token[:3]}...{token[-2:]} (len={n}, sha256_8={digest})"
 
 
@@ -657,6 +681,7 @@ def find_secret_candidates(
             "length": block_end - idx,
             "entropy": round(shannon_entropy(span_text), 4),
             "char_classes": _token_char_classes(span_text),
+            "fingerprint": _sha256_fingerprint(span_text),
             "masked_preview": f"[PEM_BLOCK len={block_end - idx}]",
             "reason": "Private key block header detected",
         })
@@ -705,6 +730,7 @@ def find_secret_candidates(
                 "length": tok_len,
                 "entropy": round(ent, 4),
                 "char_classes": classes,
+                "fingerprint": _sha256_fingerprint(token),
                 "masked_preview": _mask_token(token),
                 "reason": "URL contains embedded user:password credentials",
             })
@@ -721,6 +747,7 @@ def find_secret_candidates(
                 "length": tok_len,
                 "entropy": round(ent, 4),
                 "char_classes": classes,
+                "fingerprint": _sha256_fingerprint(token),
                 "masked_preview": _mask_token(token),
                 "reason": "Three-segment Base64URL JWT structure detected",
             })
@@ -731,7 +758,7 @@ def find_secret_candidates(
         prefix_hit = _match_known_prefix(token)
         if prefix_hit is not None:
             category, _prefix = prefix_hit
-            # Require reasonable entropy so trivial placeholders like "sk-0000000000000000000" aren't false positives.
+            # Require reasonable entropy so repeated-character placeholders aren't false positives.
             if ent >= max(2.8, entropy_threshold - 1.5) and len(classes) >= 2:
                 candidates.append({
                     "category": category,
@@ -741,6 +768,7 @@ def find_secret_candidates(
                     "length": tok_len,
                     "entropy": round(ent, 4),
                     "char_classes": classes,
+                    "fingerprint": _sha256_fingerprint(token),
                     "masked_preview": _mask_token(token),
                     "reason": "Known provider secret prefix with high character diversity",
                 })
@@ -785,12 +813,37 @@ def find_secret_candidates(
             "length": tok_len,
             "entropy": round(ent, 4),
             "char_classes": classes,
+            "fingerprint": _sha256_fingerprint(token),
             "masked_preview": _mask_token(token),
             "reason": reason,
         })
         occupied.append((start, end))
 
     return candidates
+
+
+def normalize_ignore_substrings(
+    ignore_substrings: list[str] | tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    """Return deduplicated, bounded non-empty ignore substrings (<=32 items, <=128 chars each)."""
+    if not ignore_substrings:
+        return ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in ignore_substrings:
+        if len(cleaned) >= MAX_IGNORE_SUBSTRINGS:
+            break
+        if not isinstance(item, str) or not item:
+            continue
+        bounded = item[:MAX_IGNORE_SUBSTRING_LEN]
+        if bounded not in seen:
+            seen.add(bounded)
+            cleaned.append(bounded)
+    return tuple(cleaned)
+
+
+def _contains_ignored(chunk: str, ignores: tuple[str, ...]) -> bool:
+    return bool(ignores) and any(sub in chunk for sub in ignores)
 
 
 def sliding_window_hotspots(
@@ -800,6 +853,7 @@ def sliding_window_hotspots(
     step: int = DEFAULT_WINDOW_STEP,
     threshold: float = DEFAULT_ENTROPY_THRESHOLD,
     max_hotspots: int = MAX_HOTSPOTS,
+    ignore_substrings: list[str] | tuple[str, ...] | None = None,
     redact_fn: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Locate sliding-window entropy spikes across bounded input text."""
@@ -807,26 +861,29 @@ def sliding_window_hotspots(
         return []
     win = max(8, min(window_size, 512))
     stride = max(1, min(step, win))
+    ignores = normalize_ignore_substrings(ignore_substrings)
     n = len(text)
     hotspots: list[dict[str, Any]] = []
 
     if n <= win:
-        ent = shannon_entropy(text)
-        if ent >= threshold:
-            hotspots.append({
-                "start": 0,
-                "end": n,
-                "length": n,
-                "entropy": round(ent, 4),
-                "preview": _safe_window_preview(text, redact_fn=redact_fn),
-            })
+        if not _contains_ignored(text, ignores):
+            ent = shannon_entropy(text)
+            if ent >= threshold:
+                hotspots.append({
+                    "start": 0,
+                    "end": n,
+                    "length": n,
+                    "entropy": round(ent, 4),
+                    "fingerprint": _sha256_fingerprint(text),
+                    "preview": _safe_window_preview(text, redact_fn=redact_fn),
+                })
         return hotspots
 
     pos = 0
     while pos < n and len(hotspots) < max_hotspots:
         end = min(n, pos + win)
         chunk = text[pos:end]
-        if len(chunk) >= min(16, win):
+        if len(chunk) >= min(16, win) and not _contains_ignored(chunk, ignores):
             ent = shannon_entropy(chunk)
             if ent >= threshold:
                 hotspots.append({
@@ -834,6 +891,7 @@ def sliding_window_hotspots(
                     "end": end,
                     "length": len(chunk),
                     "entropy": round(ent, 4),
+                    "fingerprint": _sha256_fingerprint(chunk),
                     "preview": _safe_window_preview(chunk, redact_fn=redact_fn),
                 })
         if end == n:
@@ -893,11 +951,13 @@ def analyze_entropy(
     min_token_len: int = DEFAULT_MIN_TOKEN_LEN,
     window_size: int = DEFAULT_WINDOW_SIZE,
     window_step: int = DEFAULT_WINDOW_STEP,
+    ignore_substrings: list[str] | tuple[str, ...] | None = None,
     redact_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Run full Shannon entropy, character-class, hotspot, and secret-shape analysis."""
     bounded, truncated, orig_bytes = truncate_utf8(text, MAX_INPUT_BYTES)
     analyzed_bytes = len(bounded.encode("utf-8", errors="replace"))
+    normalized_ignores = normalize_ignore_substrings(ignore_substrings)
 
     char_ent = shannon_entropy(bounded)
     b_ent = byte_shannon_entropy(bounded.encode("utf-8", errors="replace"))
@@ -912,6 +972,7 @@ def analyze_entropy(
         window_size=window_size,
         step=window_step,
         threshold=entropy_threshold,
+        ignore_substrings=normalized_ignores,
         redact_fn=redact_fn,
     )
     obfuscation = detect_obfuscation_signals(bounded)
@@ -933,6 +994,7 @@ def analyze_entropy(
         "entropy_rating": entropy_rating(char_ent),
         "entropy_threshold": entropy_threshold,
         "min_token_len": min_token_len,
+        "ignored_substrings_count": len(normalized_ignores),
         "character_classes": char_classes,
         "hotspots": hotspots,
         "hotspot_count": len(hotspots),
@@ -1321,9 +1383,14 @@ def inspect_jwt(
     token: str,
     *,
     now_ts: float | None = None,
+    clock_skew_seconds: int = DEFAULT_CLOCK_SKEW_SECONDS,
     redact_fn: Callable[..., str] | None = None,
 ) -> dict[str, Any]:
-    """Decode and security-lint an RFC 7519 JWT completely offline."""
+    """Decode and security-lint an RFC 7519/7515 JWT completely offline."""
+    if isinstance(clock_skew_seconds, bool) or not isinstance(clock_skew_seconds, int):
+        raise ValueError("clock_skew_seconds must be an integer")
+    skew = max(0, min(clock_skew_seconds, MAX_CLOCK_SKEW_SECONDS))
+
     raw = token.strip()
     if raw.lower().startswith("bearer "):
         raw = raw[7:].strip()
@@ -1458,15 +1525,84 @@ def inspect_jwt(
     if "crit" in header:
         _add(
             "header_crit_present",
-            "low",
+            "info",
             "header.crit",
-            "Header declares 'crit' critical extensions; verifiers must explicitly understand every listed header.",
-            "Ensure the verifier rejects unknown 'crit' extensions per RFC 7515 section 4.1.11.",
+            "Header declares 'crit' critical extensions; verifiers must validate and understand every listed header per RFC 7515 section 4.1.11.",
+            "Ensure the verifier validates 'crit' syntax and rejects unknown critical extensions per RFC 7515 section 4.1.11.",
         )
+        crit_val = header.get("crit")
+        if not isinstance(crit_val, list) or len(crit_val) == 0:
+            _add(
+                "header_crit_invalid",
+                "high",
+                "header.crit",
+                "Header 'crit' must be a non-empty JSON array of non-empty strings (violates RFC 7515 section 4.1.11).",
+                "Reject tokens with malformed or empty 'crit' header parameters.",
+            )
+        else:
+            invalid_items = [x for x in crit_val if not isinstance(x, str) or not x.strip()]
+            if invalid_items:
+                _add(
+                    "header_crit_invalid",
+                    "high",
+                    "header.crit",
+                    "Header 'crit' contains non-string or empty extension header name(s) (violates RFC 7515 section 4.1.11).",
+                    "Reject tokens whose 'crit' array contains empty or non-string entries.",
+                )
+
+            valid_names = [x for x in crit_val if isinstance(x, str) and x.strip()]
+            if len(set(valid_names)) != len(valid_names):
+                _add(
+                    "header_crit_duplicate",
+                    "medium",
+                    "header.crit",
+                    "Header 'crit' contains duplicate extension header name(s) (violates RFC 7515 section 4.1.11).",
+                    "Reject tokens with duplicate header names inside 'crit'.",
+                )
+
+            std_violations = sorted({name for name in valid_names if name in _JWS_STANDARD_HEADERS})
+            if std_violations:
+                safe_std = ", ".join(sanitize_control_chars(n) for n in std_violations[:10])
+                _add(
+                    "header_crit_standard_header",
+                    "high",
+                    "header.crit",
+                    f"Header 'crit' illegally lists standard JWS header name(s): {safe_std} (violates RFC 7515 section 4.1.11).",
+                    "Remove standard JWS header names from 'crit' and reject non-compliant tokens.",
+                )
+
+            missing_ext = sorted({
+                name for name in valid_names
+                if name not in _JWS_STANDARD_HEADERS and name not in header
+            })
+            if missing_ext:
+                safe_missing = ", ".join(sanitize_control_chars(n) for n in missing_ext[:10])
+                _add(
+                    "header_crit_missing_extension",
+                    "high",
+                    "header.crit",
+                    f"Header 'crit' references extension header(s) absent from the JOSE header: {safe_missing} (violates RFC 7515 section 4.1.11).",
+                    "Reject tokens whose 'crit' parameter references headers missing from the JWS header object.",
+                )
+
+            present_ext = sorted({
+                name for name in valid_names
+                if name not in _JWS_STANDARD_HEADERS and name in header
+            })
+            if present_ext:
+                safe_ext = ", ".join(sanitize_control_chars(n) for n in present_ext[:10])
+                _add(
+                    "header_crit_unsupported",
+                    "medium",
+                    "header.crit",
+                    f"Header 'crit' requires unsupported critical extension(s): {safe_ext} (RFC 7515 section 4.1.11).",
+                    "Reject tokens declaring critical extensions that the verifier does not explicitly implement.",
+                )
 
     # 4. Registered time & audience claims (exp, nbf, iat, iss, aud)
     timestamps: dict[str, Any] = {
         "now_iso": _format_unix_iso(now),
+        "clock_skew_seconds": skew,
         "exp_iso": None,
         "nbf_iso": None,
         "iat_iso": None,
@@ -1498,13 +1634,15 @@ def inspect_jwt(
             timestamps["exp_iso"] = _format_unix_iso(exp_f)
             delta = exp_f - now
             timestamps["ttl_seconds"] = round(delta, 2)
-            timestamps["is_expired"] = delta < 0
-            if delta < 0:
+            is_expired = (delta + skew) < 0
+            timestamps["is_expired"] = is_expired
+            if is_expired:
+                skew_note = f"; exceeds {skew}s clock skew tolerance" if skew > 0 else ""
                 _add(
                     "expired_token",
                     "medium",
                     "payload.exp",
-                    f"Token expired {int(abs(delta))}s ago ({timestamps['exp_iso']}).",
+                    f"Token expired {int(abs(delta))}s ago ({timestamps['exp_iso']}{skew_note}).",
                     "Reject expired tokens and require re-authentication or refresh.",
                 )
             elif delta > 90 * 86400:
@@ -1529,14 +1667,15 @@ def inspect_jwt(
         else:
             nbf_f = float(nbf_val)
             timestamps["nbf_iso"] = _format_unix_iso(nbf_f)
-            not_yet = nbf_f > now
+            not_yet = nbf_f > (now + skew)
             timestamps["is_not_yet_valid"] = not_yet
             if not_yet:
+                skew_note = f"; exceeds {skew}s clock skew tolerance" if skew > 0 else ""
                 _add(
                     "future_nbf",
                     "medium",
                     "payload.nbf",
-                    f"Token is not yet valid ('nbf' is {int(nbf_f - now)}s in the future).",
+                    f"Token is not yet valid ('nbf' is {int(nbf_f - now)}s in the future{skew_note}).",
                     "Reject tokens prior to their 'nbf' timestamp (allowing only bounded clock skew).",
                 )
 

@@ -1,11 +1,14 @@
 # Hermes Entropy Shield (`entropy-shield`)
 
-Offline Shannon entropy profiler, bounded multi-layer deobfuscator, RFC 7519 JWT security inspector, and optional redacting `transform_tool_result` auditor for [NousResearch Hermes Agent](https://github.com/NousResearch/hermes-agent).
+![Entropy Shield Hermes Plugin Banner](docs/banner.png)
+
+**Version `1.1.0`** · Offline Shannon entropy profiler, bounded multi-layer deobfuscator, RFC 7519/7515 JWT security inspector, and optional redacting `transform_tool_result` auditor for [NousResearch Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
 - **Zero third-party dependencies** (Python 3.10+ standard library only)
 - **100% offline** (zero outbound network calls; tokens and payloads never leave the machine)
 - **Host-isolation ready** (`isolation.verdict: "host"`, `host_ready: true`)
 - **Passive by default** (tool outputs are audited without mutation unless `redact_detected_secrets: true` is opted in)
+- **Open-access MIT license** (zero paywalls, zero license keys)
 
 ---
 
@@ -28,9 +31,9 @@ hermes plugins doctor /path/to/hermes-entropy-shield
 
 | Tool | Purpose |
 | :--- | :--- |
-| `entropy_analyze` | Computes character and byte Shannon entropy, character-class ratios (hex, Base64, printable ASCII, non-ASCII), sliding-window entropy hotspots, candidate high-entropy secret classifications (excluding benign UUIDs, URLs, file paths, dotted identifiers, standard hex/0x/SRI digests, binary `data:` URIs, public PEM certificates, and OpenSSH public keys), and obfuscation signals. |
+| `entropy_analyze` | Computes character and byte Shannon entropy, character-class ratios (hex, Base64, printable ASCII, non-ASCII), sliding-window entropy hotspots (each tagged with an 8-char non-reversible SHA-256 `fingerprint` for correlation without exposing raw text), optional bounded `ignore_substrings` hotspot filtering (up to 32 entries, max 128 chars each), candidate high-entropy secret classifications (excluding benign UUIDs, URLs, file paths, dotted identifiers, standard hex/0x/SRI digests, binary `data:` URIs, public PEM certificates, and OpenSSH public keys), and obfuscation signals. |
 | `entropy_deobfuscate` | Recursively peels `1..6` encoding layers (`url_decode`, `html_entity`, `unicode_escape`, `hex_escape`, `base64_decode`) with zero code execution, strict 64 KiB input/output caps, `4.0x` expansion-ratio ceiling, strict Base64 padding validation, cycle detection, and step-by-step layer trace. |
-| `entropy_inspect_jwt` | Offline RFC 7519 Base64URL header/payload decoder and security linter. Flags `alg="none"`, empty or malformed Base64URL signatures, missing/invalid/expired `exp`, future `nbf`, missing/invalid/future `iat`, missing `iss`/`aud`, sensitive unencrypted payload claim keys, excessive JSON nesting depth, and `jku`/`x5u`/`jwk`/`kid` header injection risks. Always redacts raw signature bytes and sensitive claim values. |
+| `entropy_inspect_jwt` | Offline RFC 7519/7515 Base64URL header/payload decoder and security linter. Supports optional `clock_skew_seconds` (clamped `0..300`, default `0`) for `exp`/`nbf` validity checks and enforces RFC 7515 section 4.1.11 `crit` header validation (non-empty list of non-empty strings, no duplicates, no standard JWS header names, presence check in the JOSE header, and unsupported critical extension flagging). Also flags `alg="none"`, empty or malformed Base64URL signatures, missing/invalid/expired `exp`, future `nbf`, missing/invalid/future `iat`, missing `iss`/`aud`, sensitive unencrypted payload claim keys, excessive JSON nesting depth, and `jku`/`x5u`/`jwk`/`kid` header injection risks. Always redacts raw signature bytes and sensitive claim values. |
 | `entropy_shield_stats` | Reads non-sensitive aggregate telemetry counts from `<HERMES_HOME>/plugin-data/entropy-shield/stats.json` (pass `{"reset": true}` to clear counters). |
 
 ---
@@ -51,12 +54,15 @@ hermes plugins doctor /path/to/hermes-entropy-shield
 ## Slash Command
 
 ```text
-/entropy analyze <text>   Profile Shannon entropy, hotspots, and secret candidates
+/entropy analyze <text>   Profile Shannon entropy, hotspot fingerprints, and secret candidates
 /entropy decode <text>    Peel up to 4 encoding layers safely offline
-/entropy jwt <token>      Offline RFC 7519 JWT decode & security audit
+/entropy jwt <token>      Offline RFC 7519/7515 JWT decode & security audit
 /entropy stats [reset]    Display or reset aggregate non-sensitive telemetry
+/entropy mode             Show active guard mode, thresholds, and redaction policy (read-only)
 /entropy help             Show usage summary
 ```
+
+`/entropy mode` is strictly read-only: it displays the active guard mode (`passive_audit`, `active_redact`, or `disabled`), effective `entropy_threshold` and `min_token_len` values, and redaction policy without modifying configuration or writing telemetry files.
 
 ---
 
@@ -75,18 +81,21 @@ Configure under `plugins.entries.entropy-shield.settings`:
 
 ## Examples
 
-### 1. Analyze Shannon Entropy & Hotspots
+### 1. Analyze Shannon Entropy, Hotspot Fingerprints, and `ignore_substrings`
 
 ```json
 {
   "tool": "entropy_analyze",
   "args": {
-    "text": "deployment_id=550e8400-e29b-41d4-a716-446655440000 commit=0123456789abcdef0123456789abcdef01234567"
+    "text": "deployment_id=550e8400-e29b-41d4-a716-446655440000 commit=0123456789abcdef0123456789abcdef01234567",
+    "ignore_substrings": ["KNOWN_BUILD_ASSET_TAG"]
   }
 }
 ```
 
-Benign UUIDs and 40-char unprefixed hex commit hashes are filtered out so `candidate_count` stays `0`.
+- Benign UUIDs and 40-char unprefixed hex commit hashes are filtered out so `candidate_count` stays `0`.
+- Each reported hotspot includes an 8-character non-reversible SHA-256 `fingerprint` (`hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:8]`) so recurring spikes can be correlated without exposing raw token material.
+- Hotspots containing any entry in `ignore_substrings` (bounded to at most 32 items of at most 128 characters each) are skipped.
 
 ### 2. Multi-Layer Offline Deobfuscation
 
@@ -102,18 +111,21 @@ Benign UUIDs and 40-char unprefixed hex commit hashes are filtered out so `candi
 
 Peels `url_decode` -> `base64_decode` -> `url_decode` and returns the step-by-step entropy trace plus decoded preview.
 
-### 3. Offline RFC 7519 JWT Audit
+### 3. Offline RFC 7519/7515 JWT Audit with Clock Skew and `crit` Checks
 
 ```json
 {
   "tool": "entropy_inspect_jwt",
   "args": {
-    "token": "<header_b64url>.<payload_b64url>.<signature_b64url>"
+    "token": "<header_b64url>.<payload_b64url>.<signature_b64url>",
+    "clock_skew_seconds": 30
   }
 }
 ```
 
-Returns decoded `header`, redacted `payload` (sensitive claim keys masked as `"[REDACTED_CLAIM]"`), redacted `signature` (`"[REDACTED_SIG len=... sha256_8=...]"`), parsed UTC timestamps, `findings`, `risk_level`, and `security_score` (`0..100`).
+- Returns decoded `header`, redacted `payload` (sensitive claim keys masked as `"[REDACTED_CLAIM]"`), redacted `signature` (`"[REDACTED_SIG len=... sha256_8=...]"`), parsed UTC timestamps (including clamped `clock_skew_seconds`), `findings`, `risk_level`, and `security_score` (`0..100`).
+- `clock_skew_seconds` is clamped to `0..300` (default `0`) and applied to `exp` and `nbf` validity checks.
+- RFC 7515 section 4.1.11 `crit` validation checks that `crit` (if present) is a non-empty list of non-empty strings without duplicates, contains no standard JWS header names (`alg`, `jku`, `jwk`, `kid`, `x5u`, `x5c`, `x5t`, `x5t#S256`, `typ`, `cty`, `crit`), and that every listed extension header exists in the JOSE header object, flagging violations (`header_crit_invalid`, `header_crit_duplicate`, `header_crit_standard_header`, `header_crit_missing_extension`) and unsupported critical extensions (`header_crit_unsupported`).
 
 ---
 
@@ -123,22 +135,21 @@ Every tool returns a JSON envelope: `{"ok": true, ...}` on success or `{"ok": fa
 
 | Code | Meaning |
 | :--- | :--- |
-| `INVALID_ARGUMENT` | Missing required field, wrong type, unsupported layer name, or out-of-range numeric parameter. |
+| `INVALID_ARGUMENT` | Missing required field, wrong type, unsupported layer name, oversized `ignore_substrings` list/entry, or out-of-range numeric parameter. |
 | `MALFORMED_JWT` | Token is empty, exceeds 64 KiB, does not have 3 dot-separated segments, or header/payload is not valid Base64URL UTF-8 JSON. |
 | `STORAGE_ERROR` | Unable to read or write `<HERMES_HOME>/plugin-data/entropy-shield/stats.json`. |
 | `INTERNAL_ERROR` | Unexpected runtime error caught defensively by the handler boundary. |
 
 ---
 
-## NousResearch Rule 13 Disclosures
+## Security & Disclosures
 
-- **Registered Surfaces**: Registers 4 tools (`entropy_analyze`, `entropy_deobfuscate`, `entropy_inspect_jwt`, `entropy_shield_stats`), 1 lifecycle hook (`transform_tool_result`), 1 in-session slash command (`/entropy`), and 1 read-only skill (`entropy-shield`).
-- **Network Access**: None. Every analyzer, decoder, and JWT linter runs 100% offline with zero network calls.
-- **Filesystem Persistence & Symlink Safety**: Writes only non-sensitive aggregate telemetry counters to `<HERMES_HOME>/plugin-data/entropy-shield/stats.json` via atomic temporary-file replacement (`0o600` file permissions, bounded cross-process advisory lock with 2 s timeout). Explicitly refuses symlinks on `plugin-data`, `entropy-shield`, `stats.json`, and `.stats.lock` before reading or writing. Never writes inside the plugin installation directory and never persists raw secrets, home paths, or tool payloads.
-- **Credential & Host Access**: Never reads `.env`, `auth.json`, external credential stores, environment secrets, or Hermes profile configuration files directly. Uses only `ctx.get_config` and optional `ctx.redact_text(text, force=True)`. Error strings scrub detected secrets, home directory usernames (Linux/macOS/Windows), and control characters.
-- **Execution & Safety**: Zero subprocess calls, zero dynamic code execution, and zero third-party packages. All decoding operates on bounded strings capped at 64 KiB input/output, `4.0x` expansion-ratio ceiling, and at most 6 recursion layers; JWT JSON inspection bounds nesting depth to 32 levels and rejects non-standard `NaN`/`Infinity` tokens.
-- **Hook Behavior & Approvals**: `transform_tool_result` matches Hermes's `tools/calls.py::_apply_transform_tool_result_hook` contract (`str | None` return), scans only the first 64 KiB in O(64 KiB) time, is fail-open, operates in passive audit mode by default (`redact_detected_secrets: false`), never auto-approves or bypasses Hermes approval prompts, and never blocks unattended runs.
-- **Isolation Compatibility**: Uses strictly public `ctx` registration surfaces and `hermes_constants` (`get_hermes_home`, `mkdir_under_hermes_home` wrapped across both import and call with stdlib fallback), maintaining `isolation.verdict == "host"` (`host_ready: true`).
+See [SECURITY.md](SECURITY.md) for the full threat model, offline guarantee, NousResearch Rules 11/12/13 disclosures, and responsible disclosure contact, and [CHANGELOG.md](CHANGELOG.md) for release history.
+
+Key invariants:
+- **Registered Surfaces**: 4 tools (`entropy_analyze`, `entropy_deobfuscate`, `entropy_inspect_jwt`, `entropy_shield_stats`), 1 lifecycle hook (`transform_tool_result`), 1 in-session slash command (`/entropy`), and 1 read-only skill (`entropy-shield`).
+- **Network Access**: None. Every analyzer, decoder, and JWT linter runs 100% offline.
+- **Filesystem Persistence & Symlink Safety**: Writes only non-sensitive aggregate counters to `<HERMES_HOME>/plugin-data/entropy-shield/stats.json` via atomic temporary-file replacement (`0o600`, `O_NOFOLLOW`, bounded 2 s cross-process lock, symlink refusal on all storage path components).
 - **Cryptographic Note**: `entropy_inspect_jwt` performs offline structural and security linting only; it does not cryptographically verify JWT signatures (`signature_verified: false`).
 
 ---
@@ -155,4 +166,4 @@ hermes plugins doctor .
 ---
 
 Engineered by Neal Frazier Tech (@1nc0gn30) • NullAI Platform  
-Repository: [https://github.com/1nc0gn30/hermes-entropy-shield](https://github.com/1nc0gn30/hermes-entropy-shield) · [https://nullai.tech](https://nullai.tech)
+MIT © 2026 Neal Frazier Tech (1nc0gn30) · [GitHub](https://github.com/1nc0gn30/hermes-entropy-shield) · [nullai.tech](https://nullai.tech)

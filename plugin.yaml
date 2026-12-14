@@ -1,9 +1,9 @@
 name: entropy-shield
-version: "1.0.0"
+version: "1.1.0"
 manifest_version: 2
 api_version: 1
-description: "Offline Shannon entropy profiler, bounded multi-layer deobfuscator, RFC 7519 JWT security inspector, and passive/opt-in redacting tool-result auditor."
-author: "1nc0gn30 (Zoth Studio)"
+description: "Offline Shannon entropy profiler, bounded multi-layer deobfuscator, RFC 7519/7515 JWT security inspector, and passive/opt-in redacting tool-result auditor."
+author: "Neal Frazier Tech (@1nc0gn30)"
 license: MIT
 homepage: "https://github.com/1nc0gn30/hermes-entropy-shield"
 tags:

@@ -8,12 +8,16 @@ from collections.abc import Callable
 from typing import Any
 
 from .engine import (
+    DEFAULT_CLOCK_SKEW_SECONDS,
     DEFAULT_DEOBFUSCATE_DEPTH,
     DEFAULT_ENTROPY_THRESHOLD,
     DEFAULT_MIN_TOKEN_LEN,
     DEFAULT_WINDOW_SIZE,
     DEFAULT_WINDOW_STEP,
+    MAX_CLOCK_SKEW_SECONDS,
     MAX_DEOBFUSCATE_DEPTH,
+    MAX_IGNORE_SUBSTRING_LEN,
+    MAX_IGNORE_SUBSTRINGS,
     MAX_INPUT_BYTES,
     MIN_DEOBFUSCATE_DEPTH,
     analyze_entropy,
@@ -162,12 +166,31 @@ def handle_entropy_analyze(args: dict[str, Any], **kwargs: Any) -> str:
         if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 1:
             return _err("INVALID_ARGUMENT", "Field 'window_step' must be a positive integer.")
 
+        raw_ignore = args.get("ignore_substrings")
+        if raw_ignore is not None:
+            if not isinstance(raw_ignore, list) or not all(isinstance(x, str) for x in raw_ignore):
+                return _err(
+                    "INVALID_ARGUMENT",
+                    "Field 'ignore_substrings' must be an array of strings.",
+                )
+            if len(raw_ignore) > MAX_IGNORE_SUBSTRINGS:
+                return _err(
+                    "INVALID_ARGUMENT",
+                    f"Field 'ignore_substrings' supports at most {MAX_IGNORE_SUBSTRINGS} items.",
+                )
+            if any(len(x) > MAX_IGNORE_SUBSTRING_LEN for x in raw_ignore):
+                return _err(
+                    "INVALID_ARGUMENT",
+                    f"Each 'ignore_substrings' entry must be at most {MAX_IGNORE_SUBSTRING_LEN} characters.",
+                )
+
         analysis = analyze_entropy(
             text,
             entropy_threshold=threshold,
             min_token_len=raw_min_len,
             window_size=raw_win,
             window_step=raw_step,
+            ignore_substrings=raw_ignore,
             redact_fn=_get_redact_fn(),
         )
         return _ok({"analysis": analysis})
@@ -234,8 +257,20 @@ def handle_entropy_inspect_jwt(args: dict[str, Any], **kwargs: Any) -> str:
         if not isinstance(token, str) or not token.strip():
             return _err("INVALID_ARGUMENT", "Field 'token' is required and must be a non-empty string.")
 
+        raw_skew = args.get("clock_skew_seconds", DEFAULT_CLOCK_SKEW_SECONDS)
+        if isinstance(raw_skew, bool) or not isinstance(raw_skew, int):
+            return _err(
+                "INVALID_ARGUMENT",
+                f"Field 'clock_skew_seconds' must be an integer (clamped to 0..{MAX_CLOCK_SKEW_SECONDS}).",
+            )
+        skew = max(0, min(raw_skew, MAX_CLOCK_SKEW_SECONDS))
+
         try:
-            inspection = inspect_jwt(token, redact_fn=_get_redact_fn())
+            inspection = inspect_jwt(
+                token,
+                clock_skew_seconds=skew,
+                redact_fn=_get_redact_fn(),
+            )
         except ValueError as exc:
             return _err("MALFORMED_JWT", str(exc))
         return _ok({"jwt": inspection})
@@ -357,8 +392,9 @@ def _format_help() -> str:
         "Usage:\n"
         "  /entropy analyze <text>   Compute Shannon entropy, hotspots, and secret candidates\n"
         "  /entropy decode <text>    Safely peel up to 4 encoding layers (url/base64/hex/unicode/html)\n"
-        "  /entropy jwt <token>      Offline RFC 7519 JWT decode & security lint (signature redacted)\n"
+        "  /entropy jwt <token>      Offline RFC 7519/7515 JWT decode & security lint (signature redacted)\n"
         "  /entropy stats [reset]    Show (or reset) aggregate non-sensitive telemetry counts\n"
+        "  /entropy mode             Show active guard mode, thresholds, and redaction policy (read-only)\n"
         "  /entropy help             Show this help text"
     )
 
@@ -404,6 +440,9 @@ def handle_entropy_command(raw_args: str = "", **kwargs: Any) -> str:
                     f"  - [{cand['severity']}] {cand['category']} "
                     f"(len={cand['length']}, H={cand['entropy']}): {cand['masked_preview']}"
                 )
+            if res["hotspots"]:
+                fps = ", ".join(h["fingerprint"] for h in res["hotspots"][:5])
+                lines.append(f"Hotspot fingerprints: {fps}")
             if res["obfuscation_signals"]:
                 sig_str = ", ".join(f"{s['layer']}({s['count']})" for s in res["obfuscation_signals"])
                 lines.append(f"Obfuscation signals: {sig_str}")
@@ -468,6 +507,42 @@ def handle_entropy_command(raw_args: str = "", **kwargs: Any) -> str:
             if stats["by_tool"]:
                 tools_s = ", ".join(f"{k}={v}" for k, v in sorted(stats["by_tool"].items()))
                 lines.append(f"By tool: {tools_s}")
+            return "\n".join(lines)
+
+        if sub == "mode":
+            scan_enabled = _cfg_bool("scan_tool_results", True)
+            redact_enabled = _cfg_bool("redact_detected_secrets", False)
+            threshold = _cfg_float("entropy_threshold", DEFAULT_ENTROPY_THRESHOLD)
+            min_len = _cfg_int("min_token_len", DEFAULT_MIN_TOKEN_LEN)
+            ctx_redact_available = _get_redact_fn() is not None
+
+            if not scan_enabled:
+                guard_mode = "disabled"
+                redaction_policy = "disabled (scan_tool_results=false; outputs untouched)"
+            elif redact_enabled:
+                guard_mode = "active_redact"
+                redaction_policy = (
+                    "opt-in redaction (redact_detected_secrets=true; "
+                    f"ctx.redact_text={'bound' if ctx_redact_available else 'unavailable'} + [ENTROPY_REDACTED])"
+                )
+            else:
+                guard_mode = "passive_audit"
+                redaction_policy = (
+                    "passive audit only (redact_detected_secrets=false; outputs untouched)"
+                )
+
+            lines = [
+                f"Entropy Shield Mode (read-only) — guard_mode={guard_mode}",
+                f"Tool-result scanning: scan_tool_results={scan_enabled} (first {MAX_INPUT_BYTES // 1024} KiB)",
+                f"Redaction policy: {redaction_policy}",
+                f"Thresholds: entropy_threshold={threshold} bits/char | min_token_len={min_len} chars",
+                "Telemetry policy: non-sensitive aggregates only (<HERMES_HOME>/plugin-data/entropy-shield/stats.json)",
+            ]
+            if rest:
+                lines.append(
+                    "Note: /entropy mode is read-only and does not modify settings; "
+                    "configure under plugins.entries.entropy-shield.settings."
+                )
             return "\n".join(lines)
 
         return f"Unknown /entropy subcommand {sub!r}.\n\n{_format_help()}"

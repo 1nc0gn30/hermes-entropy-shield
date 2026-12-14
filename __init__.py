@@ -23,6 +23,7 @@ from .tools import (
     unbind_runtime,
 )
 
+__version__ = "1.1.0"
 SKILL_NAME = "entropy-shield"
 SKILL_DESCRIPTION = (
     "Offline Shannon entropy profiling, bounded multi-layer deobfuscation "
@@ -70,8 +71,8 @@ def register(ctx: Any) -> None:
         register_command(
             "entropy",
             handle_entropy_command,
-            description="Offline Shannon entropy profiler, safe deobfuscator, and RFC 7519 JWT auditor",
-            args_hint="[analyze <text> | decode <text> | jwt <token> | stats | help]",
+            description="Offline Shannon entropy profiler, safe deobfuscator, and RFC 7519/7515 JWT auditor",
+            args_hint="[analyze <text> | decode <text> | jwt <token> | stats | mode | help]",
         )
 
     register_skill = getattr(ctx, "register_skill", None)

@@ -6,8 +6,9 @@ ENTROPY_ANALYZE_SCHEMA: dict = {
     "name": "entropy_analyze",
     "description": (
         "Compute Shannon entropy (bits/char and bits/byte), character-class breakdown, "
-        "sliding-window entropy hotspots, secret-shape classifications, and obfuscation "
-        "signals on text completely offline (capped at 64 KiB)."
+        "sliding-window entropy hotspots (with 8-char non-reversible SHA-256 fingerprints "
+        "and optional ignore_substrings filtering), secret-shape classifications, and "
+        "obfuscation signals on text completely offline (capped at 64 KiB)."
     ),
     "parameters": {
         "type": "object",
@@ -31,6 +32,16 @@ ENTROPY_ANALYZE_SCHEMA: dict = {
             "window_step": {
                 "type": "integer",
                 "description": "Sliding window stride in characters (default: 16).",
+            },
+            "ignore_substrings": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 32,
+                "description": (
+                    "Optional list of substrings to ignore when reporting sliding-window "
+                    "entropy hotspots (max 32 items, max 128 chars each; hotspots containing "
+                    "any listed substring are skipped)."
+                ),
             },
         },
         "required": ["text"],
@@ -72,8 +83,9 @@ ENTROPY_DEOBFUSCATE_SCHEMA: dict = {
 ENTROPY_INSPECT_JWT_SCHEMA: dict = {
     "name": "entropy_inspect_jwt",
     "description": (
-        "Offline RFC 7519 JWT Base64URL decoder and security linter. Inspects alg=none, "
-        "empty signatures, exp/nbf/iat/iss/aud claims, sensitive payload claim keys, "
+        "Offline RFC 7519/7515 JWT Base64URL decoder and security linter. Inspects alg=none, "
+        "empty signatures, exp/nbf/iat/iss/aud claims (with optional 0..300s clock skew), "
+        "RFC 7515 section 4.1.11 'crit' header compliance, sensitive payload claim keys, "
         "and jku/x5u/jwk/kid header injection risks without network egress. Always "
         "redacts the raw signature and sensitive claim values."
     ),
@@ -83,6 +95,15 @@ ENTROPY_INSPECT_JWT_SCHEMA: dict = {
             "token": {
                 "type": "string",
                 "description": "JWT string (optional leading 'Bearer ' prefix is stripped automatically).",
+            },
+            "clock_skew_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 300,
+                "description": (
+                    "Optional clock skew tolerance in seconds when evaluating 'exp' and 'nbf' "
+                    "claims (clamped to 0..300, default: 0)."
+                ),
             },
         },
         "required": ["token"],
